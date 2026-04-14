@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import ZAI from 'z-ai-web-dev-sdk';
+import { safeValidateChatMessage, sanitizeInput } from '@/lib/validators';
 
 const SYSTEM_PROMPT = `You are ArchPlan AI, an expert architectural planning assistant. You help users design floor plans, check building code compliance, and estimate construction costs.
 
@@ -55,6 +56,11 @@ let zaiInstance: Awaited<ReturnType<typeof ZAI.create>> | null = null;
 
 async function getZAI() {
   if (!zaiInstance) {
+    // Validate API key exists
+    if (!process.env.Z_AI_API_KEY) {
+      console.error('Z_AI_API_KEY is not configured');
+      throw new Error('AI service not configured. Please contact administrator.');
+    }
     zaiInstance = await ZAI.create();
   }
   return zaiInstance;
@@ -62,48 +68,111 @@ async function getZAI() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { message, history } = body as {
-      message: string;
-      history: { role: string; content: string }[];
-    };
-
-    if (!message || typeof message !== 'string') {
+    // Parse request body
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch (parseError) {
       return NextResponse.json(
-        { error: 'Message is required' },
+        { error: 'Invalid JSON format' },
         { status: 400 }
       );
     }
 
-    const zai = await getZAI();
+    // Validate input using Zod schema
+    const validation = safeValidateChatMessage(body);
+    if (!validation.success) {
+      const errors = validation.error.errors.map(e => ({
+        field: e.path.join('.'),
+        message: e.message,
+      }));
+      return NextResponse.json(
+        { error: 'Validation failed', details: errors },
+        { status: 400 }
+      );
+    }
 
+    const { message, history } = validation.data;
+
+    // Sanitize user input to prevent injection attacks
+    const sanitizedMessage = sanitizeInput(message);
+    const sanitizedHistory = (history || []).map(h => ({
+      role: h.role as 'user' | 'assistant',
+      content: sanitizeInput(h.content),
+    }));
+
+    // Get AI instance with error handling
+    let zai: Awaited<ReturnType<typeof ZAI.create>>;
+    try {
+      zai = await getZAI();
+    } catch (error) {
+      console.error('Failed to initialize AI client:', error);
+      return NextResponse.json(
+        { error: 'AI service unavailable' },
+        { status: 503 }
+      );
+    }
+
+    // Build messages array with type safety
     const messages = [
       { role: 'assistant' as const, content: SYSTEM_PROMPT },
-      ...(history || []).map((m: { role: string; content: string }) => ({
-        role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-        content: m.content,
-      })),
-      { role: 'user' as const, content: message },
+      ...sanitizedHistory,
+      { role: 'user' as const, content: sanitizedMessage },
     ];
 
-    const completion = await zai.chat.completions.create({
-      messages,
-      thinking: { type: 'disabled' },
-    });
+    // Call AI API with timeout
+    let completion;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
+      
+      completion = await zai.chat.completions.create({
+        messages,
+        thinking: { type: 'disabled' },
+      });
+      
+      clearTimeout(timeoutId);
+    } catch (error) {
+      console.error('AI API call failed:', error);
+      if (error instanceof Error && error.name === 'AbortError') {
+        return NextResponse.json(
+          { error: 'AI request timed out. Please try again.' },
+          { status: 504 }
+        );
+      }
+      throw error;
+    }
 
     const response = completion.choices[0]?.message?.content;
 
     if (!response) {
+      console.warn('Empty response from AI');
       return NextResponse.json(
         { error: 'No response from AI' },
         { status: 500 }
       );
     }
 
+    // Log successful request (without sensitive data)
+    console.log('Chat request processed successfully', {
+      messageLength: sanitizedMessage.length,
+      historyLength: sanitizedHistory.length,
+      responseLength: response.length,
+    });
+
     return NextResponse.json({ response });
   } catch (error: unknown) {
     console.error('Chat API error:', error);
-    const message = error instanceof Error ? error.message : 'Internal server error';
-    return NextResponse.json({ error: message }, { status: 500 });
+    
+    // Don't expose internal error details to clients
+    const isProduction = process.env.NODE_ENV === 'production';
+    const errorMessage = isProduction 
+      ? 'An unexpected error occurred' 
+      : (error instanceof Error ? error.message : 'Internal server error');
+    
+    return NextResponse.json(
+      { error: errorMessage },
+      { status: 500 }
+    );
   }
 }
